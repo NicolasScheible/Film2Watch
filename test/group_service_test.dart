@@ -225,6 +225,30 @@ void main() {
     expect(await groupRepository.getMember(group.id, 'bob'), isNull);
   });
 
+  /// Regressionstest für den unter den echten Firestore Rules gefundenen
+  /// Bug: `GroupRepository.deleteGroup()` versuchte zuvor,
+  /// `group_invitations` per `where('groupId', ...)` zu löschen - eine
+  /// Collection-Query, die Firestore pauschal mit `permission-denied`
+  /// ablehnt (auch für den Admin selbst), weil die Rule von `inviterUid`/
+  /// `inviteeUid` abhängt, die der Filter nicht einschränkt. Die Gruppe
+  /// löschen darf jetzt auch mit einer noch offenen (nicht angenommenen)
+  /// Einladung nicht mehr fehlschlagen - die Einladung selbst bleibt dabei
+  /// bewusst bestehen (siehe Doc-Kommentar an `deleteGroup`).
+  test('Admin kann Gruppe mit noch offener Einladung löschen', () async {
+    final group = await groupService.createGroup(name: 'Filmabend', creatorUid: 'alice');
+    await groupService.inviteFriend(groupId: group.id, inviterUid: 'alice', inviteeUid: 'bob');
+
+    await groupService.deleteGroup(groupId: group.id, callerUid: 'alice');
+
+    expect(await groupRepository.getGroup(group.id), isNull);
+    expect(await groupRepository.getMember(group.id, 'alice'), isNull);
+    expect(
+      await groupRepository.invitationExists(group.id, 'bob'),
+      isTrue,
+      reason: 'die offene Einladung bleibt bewusst bestehen, siehe deleteGroup()-Doc-Kommentar',
+    );
+  });
+
   test('Admin kann nicht einfach die Gruppe verlassen, solange weitere Mitglieder da sind', () async {
     final group = await groupService.createGroup(name: 'Filmabend', creatorUid: 'alice');
     await groupService.inviteFriend(groupId: group.id, inviterUid: 'alice', inviteeUid: 'bob');

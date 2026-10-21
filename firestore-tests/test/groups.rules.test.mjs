@@ -154,6 +154,50 @@ before(async () => {
     await db.doc('users/ivan/groups/heidi-ivan-shared').set({ groupId: 'heidi-ivan-shared' });
     await db.doc('users/ivan/groups/ivan-judy-only').set({ groupId: 'ivan-judy-only' });
     await db.doc('users/judy/groups/ivan-judy-only').set({ groupId: 'ivan-judy-only' });
+
+    // Fixtures für GroupRepository.deleteGroup() (Bugfix: die Methode
+    // fragte zuvor group_invitations per `where('groupId', ...)` ab, was
+    // Firestore als Query pauschal mit permission-denied ablehnt - auch für
+    // den Admin, der selbst der Inviter ist - siehe GroupRepository.deleteGroup()
+    // Doc-Kommentar und README "Datenmodell (Gruppen)"). deleteGroup() räumt offene Einladungen
+    // seitdem bewusst NICHT mehr aktiv auf (siehe Doc-Kommentar dort);
+    // jeder dieser Tests simuliert exakt den Batch (members löschen +
+    // Gruppendokument löschen), den GroupRepository.deleteGroup() ausführt.
+    await db.doc('groups/delgroup-a').set({
+      id: 'delgroup-a', name: 'Ohne Einladungen', photo_url: null,
+      created_by: 'alice', created_at: now(), updated_at: now(),
+    });
+    await db.doc('groups/delgroup-a/members/alice').set({ uid: 'alice', role: 'admin', joined_at: now() });
+    await db.doc('groups/delgroup-a/members/bob').set({ uid: 'bob', role: 'member', joined_at: now() });
+
+    await db.doc('groups/delgroup-b').set({
+      id: 'delgroup-b', name: 'Eine offene Einladung', photo_url: null,
+      created_by: 'alice', created_at: now(), updated_at: now(),
+    });
+    await db.doc('groups/delgroup-b/members/alice').set({ uid: 'alice', role: 'admin', joined_at: now() });
+    await db.doc('groups/delgroup-b/members/bob').set({ uid: 'bob', role: 'member', joined_at: now() });
+    await db.doc('group_invitations/delgroup-b_carol').set({
+      groupId: 'delgroup-b', inviterUid: 'alice', inviteeUid: 'carol', createdAt: now(),
+    });
+
+    await db.doc('groups/delgroup-c').set({
+      id: 'delgroup-c', name: 'Mehrere offene Einladungen', photo_url: null,
+      created_by: 'alice', created_at: now(), updated_at: now(),
+    });
+    await db.doc('groups/delgroup-c/members/alice').set({ uid: 'alice', role: 'admin', joined_at: now() });
+    await db.doc('group_invitations/delgroup-c_erin').set({
+      groupId: 'delgroup-c', inviterUid: 'alice', inviteeUid: 'erin', createdAt: now(),
+    });
+    await db.doc('group_invitations/delgroup-c_frank').set({
+      groupId: 'delgroup-c', inviterUid: 'alice', inviteeUid: 'frank', createdAt: now(),
+    });
+
+    await db.doc('groups/delgroup-e').set({
+      id: 'delgroup-e', name: 'Unberechtigter Löschversuch', photo_url: null,
+      created_by: 'alice', created_at: now(), updated_at: now(),
+    });
+    await db.doc('groups/delgroup-e/members/alice').set({ uid: 'alice', role: 'admin', joined_at: now() });
+    await db.doc('groups/delgroup-e/members/bob').set({ uid: 'bob', role: 'member', joined_at: now() });
   });
 });
 
@@ -263,6 +307,100 @@ describe('group_invitations/{invitationId}', () => {
     await assertSucceeds(
       db.doc('groups/g1/members/carol').set({ uid: 'carol', role: 'member', joined_at: now() }),
     );
+  });
+});
+
+// Bugfix: GroupRepository.deleteGroup() darf nicht mehr versuchen,
+// group_invitations per Query nach groupId zu löschen (siehe Fixtures oben
+// für die Begründung). Jeder Test hier bildet exakt den Batch nach, den
+// deleteGroup() jetzt ausführt (members löschen + Gruppendokument löschen),
+// und prüft zusätzlich, dass eine eventuell vorhandene Einladung davon
+// unberührt bleibt (bewusst in Kauf genommene, dokumentierte Nebenwirkung).
+describe('GroupRepository.deleteGroup() - Löschen trotz offener Einladungen', () => {
+  it('A) löscht eine Gruppe ohne offene Einladungen erfolgreich', async () => {
+    const db = testEnv.authenticatedContext('alice').firestore();
+    const batch = db.batch();
+    batch.delete(db.doc('groups/delgroup-a/members/alice'));
+    batch.delete(db.doc('groups/delgroup-a/members/bob'));
+    batch.delete(db.doc('groups/delgroup-a'));
+    await assertSucceeds(batch.commit());
+
+    await testEnv.withSecurityRulesDisabled(async (context) => {
+      const checkDb = context.firestore();
+      const group = await checkDb.doc('groups/delgroup-a').get();
+      const member = await checkDb.doc('groups/delgroup-a/members/alice').get();
+      if (group.exists || member.exists) {
+        throw new Error('Gruppe/Mitgliedschaft wurden nicht vollständig gelöscht.');
+      }
+    });
+  });
+
+  it('B) löscht eine Gruppe mit einer offenen Einladung erfolgreich - die Einladung bleibt bewusst bestehen', async () => {
+    const db = testEnv.authenticatedContext('alice').firestore();
+    const batch = db.batch();
+    batch.delete(db.doc('groups/delgroup-b/members/alice'));
+    batch.delete(db.doc('groups/delgroup-b/members/bob'));
+    batch.delete(db.doc('groups/delgroup-b'));
+    await assertSucceeds(batch.commit());
+
+    await testEnv.withSecurityRulesDisabled(async (context) => {
+      const checkDb = context.firestore();
+      const group = await checkDb.doc('groups/delgroup-b').get();
+      if (group.exists) throw new Error('Gruppe wurde nicht gelöscht.');
+      const invitation = await checkDb.doc('group_invitations/delgroup-b_carol').get();
+      if (!invitation.exists) {
+        throw new Error('Die offene Einladung hätte (bewusst) erhalten bleiben müssen.');
+      }
+    });
+  });
+
+  it('C) löscht eine Gruppe mit mehreren offenen Einladungen erfolgreich', async () => {
+    const db = testEnv.authenticatedContext('alice').firestore();
+    const batch = db.batch();
+    batch.delete(db.doc('groups/delgroup-c/members/alice'));
+    batch.delete(db.doc('groups/delgroup-c'));
+    await assertSucceeds(batch.commit());
+
+    await testEnv.withSecurityRulesDisabled(async (context) => {
+      const checkDb = context.firestore();
+      const group = await checkDb.doc('groups/delgroup-c').get();
+      if (group.exists) throw new Error('Gruppe wurde nicht gelöscht.');
+      const erin = await checkDb.doc('group_invitations/delgroup-c_erin').get();
+      const frank = await checkDb.doc('group_invitations/delgroup-c_frank').get();
+      if (!erin.exists || !frank.exists) {
+        throw new Error('Beide offenen Einladungen hätten (bewusst) erhalten bleiben müssen.');
+      }
+    });
+  });
+
+  it('E) verbietet es einem Nicht-Admin, die Gruppe zu löschen', async () => {
+    const db = testEnv.authenticatedContext('bob').firestore();
+    const batch = db.batch();
+    batch.delete(db.doc('groups/delgroup-e/members/alice'));
+    batch.delete(db.doc('groups/delgroup-e/members/bob'));
+    batch.delete(db.doc('groups/delgroup-e'));
+    await assertFails(batch.commit());
+
+    await testEnv.withSecurityRulesDisabled(async (context) => {
+      const checkDb = context.firestore();
+      const group = await checkDb.doc('groups/delgroup-e').get();
+      if (!group.exists) {
+        throw new Error('Die Gruppe wurde trotz fehlgeschlagenem Batch gelöscht (Teilzustand).');
+      }
+    });
+  });
+
+  it('F) verbietet es weiterhin, Einladungen einer fremden Gruppe über groupId aufzulisten (Regression)', async () => {
+    const db = testEnv.authenticatedContext('alice').firestore();
+    await assertFails(
+      db.collection('group_invitations').where('groupId', '==', 'delgroup-c').get(),
+    );
+  });
+
+  it('F) verbietet es einem Fremden, eine einzelne Einladung einer anderen Gruppe zu lesen oder zu löschen', async () => {
+    const db = testEnv.authenticatedContext('bob').firestore();
+    await assertFails(db.doc('group_invitations/delgroup-c_erin').get());
+    await assertFails(db.doc('group_invitations/delgroup-c_erin').delete());
   });
 });
 

@@ -157,19 +157,39 @@ class GroupRepository {
     });
   }
 
-  /// Löscht die Gruppe inkl. aller Mitgliedschaften und offenen Einladungen
-  /// atomar in einem Batch. Firestore-Batches sind auf 500 Operationen
-  /// begrenzt; bei außergewöhnlich großen Gruppen (>499 Mitglieder+Einladungen)
-  /// schlägt der Batch kontrolliert fehl, statt unvollständig zu löschen.
+  /// Löscht die Gruppe inkl. aller Mitgliedschaften atomar in einem Batch.
+  /// Firestore-Batches sind auf 500 Operationen begrenzt; bei außergewöhnlich
+  /// großen Gruppen (>499 Mitglieder) schlägt der Batch kontrolliert fehl,
+  /// statt unvollständig zu löschen.
+  ///
+  /// Löscht bewusst KEINE offenen `group_invitations` mehr: die zuvor
+  /// genutzte Query `group_invitations.where('groupId', isEqualTo: groupId)`
+  /// wird von Firestore als Query pauschal mit `permission-denied` abgelehnt
+  /// (die Rule hängt an `inviterUid`/`inviteeUid`, die der Query-Filter nicht
+  /// einschränkt - auch für den tatsächlichen Inviter/Admin nicht beweisbar,
+  /// siehe README "Datenmodell (Gruppen)" / Bugfix-Absatz). Es gibt keine andere sichere
+  /// Möglichkeit, die betroffenen `inviteeUid`s ohne diese Query zu
+  /// ermitteln. Der Admin kann eine einzelne, ihm bekannte Einladung
+  /// jederzeit direkt löschen (die Rule erlaubt das bereits - nur das
+  /// Auflisten aller Einladungen einer Gruppe ist das Problem, nicht das
+  /// gezielte Löschen); das aktiv zu tun ohne die Query ist hier bewusst
+  /// nicht umgesetzt.
+  ///
+  /// Bekannter, hier NICHT behobener Nebeneffekt: wird eine so
+  /// zurückbleibende, verwaiste Einladung später angenommen, entstünde eine
+  /// Mitgliedschaft in der bereits gelöschten Gruppe - die `members`-Create-
+  /// Rule prüft nur `exists(group_invitations/...)`, nicht die Existenz der
+  /// Gruppe selbst. Eine naheliegende clientseitige Absicherung
+  /// (`GroupService.acceptInvitation` liest vorher `getGroup(groupId)`) ist
+  /// blockiert: `groups/{groupId}` ist nur für aktuelle Mitglieder lesbar,
+  /// ein Eingeladener kann die Gruppe also schon heute nicht lesen, bevor er
+  /// beigetreten ist - ein separater, umfassenderer, hier nicht behobener
+  /// Befund in der bestehenden Einladungs-UI.
   Future<void> deleteGroup(String groupId) async {
     final memberDocs = await _members(groupId).get();
-    final invitationDocs = await _invitations.where('groupId', isEqualTo: groupId).get();
 
     final batch = _firestore.batch();
     for (final doc in memberDocs.docs) {
-      batch.delete(doc.reference);
-    }
-    for (final doc in invitationDocs.docs) {
       batch.delete(doc.reference);
     }
     batch.delete(_groups.doc(groupId));

@@ -306,6 +306,25 @@ einfach verlassen – er muss zuerst per „Admin übertragen" ein anderes Mitgl
 (App-/Service-Ebene, `GroupService.leaveGroup`). Ist der Admin das letzte verbliebene Mitglied,
 wird die Gruppe stattdessen komplett gelöscht statt verwaist zurückzubleiben.
 
+**Bugfix: `GroupRepository.deleteGroup()` löscht offene Einladungen nicht mehr aktiv.** Die
+bisherige Implementierung fragte `group_invitations.where('groupId', isEqualTo: groupId)` ab, um
+offene Einladungen der zu löschenden Gruppe mitzuräumen. Ein Firestore-Rules-Emulator-Test hat
+bestätigt: Firestore lehnt diese Query pauschal mit `permission-denied` ab – auch für den Admin,
+der selbst der Inviter ist – weil die Rule (`inviterUid == self || inviteeUid == self`) von Feldern
+abhängt, die der `groupId`-Filter nicht einschränkt. Dadurch schlug das Löschen **jeder** Gruppe
+mit mindestens einer noch offenen Einladung komplett fehl (der Fehler trat vor dem Batch-Commit
+auf, die Gruppe blieb unverändert bestehen). `deleteGroup()` löscht jetzt nur noch `members` und
+das Gruppendokument selbst; eine offene Einladung bleibt als Dokument bewusst bestehen – der Admin
+könnte sie einzeln über ihre bekannte ID löschen, nur das Auflisten aller Einladungen einer Gruppe
+ist (und bleibt) technisch nicht möglich. `firestore.rules` wurde dafür **nicht** verändert.
+Verbleibender, bewusst nicht in diesem Schritt behobener Nebeneffekt: wird eine solche verwaiste
+Einladung später angenommen, entstünde eine Mitgliedschaft in einer bereits gelöschten Gruppe (die
+`members`-Create-Rule prüft nur `exists(group_invitations/...)`, nicht die Existenz der Gruppe
+selbst) – eine clientseitige Absicherung dagegen ist blockiert, weil die Einladungs-UI den
+eingeladenen User vorab ohnehin schon nicht als Mitglied lesen lässt (`groups/{groupId}` ist nur
+für aktuelle Mitglieder lesbar) und somit bereits unabhängig davon nicht wie vorgesehen
+funktioniert – ein separater, hier nicht behobener Befund.
+
 **Bekannte technische Grenze bei Gruppenbildern:** Firebase Storage Security Rules können keine
 Firestore-Daten lesen. „Nur der Admin von Gruppe X darf das Bild ändern" lässt sich damit auf
 reiner Storage-Ebene nicht durchsetzen (das bräuchte Firebase Auth Custom Claims + eine Cloud
