@@ -18,6 +18,20 @@ service cloud.firestore {
         && exists(/databases/$(database)/documents/groups/$(groupId)/members/$(request.auth.uid));
     }
 
+    // Einladungs-ID ist deterministisch "{groupId}_{inviteeUid}" (siehe
+    // group_invitations unten) - ein Nutzer kann diese Bedingung daher nur
+    // für Gruppen erfüllen, zu denen er tatsächlich eine (noch offene)
+    // Einladung besitzt, nie durch bloßes Erraten einer groupId. Die
+    // Einladung selbst ist nicht fälschbar: ihre create-Regel erzwingt
+    // `inviterUid == request.auth.uid` und `isGroupAdmin(groupId)`, ein
+    // Nutzer kann sich also keine Einladung zu einer fremden Gruppe
+    // ausstellen, um sich darüber Lesezugriff zu verschaffen (siehe §G in
+    // groups.rules.test.mjs).
+    function hasOpenInvitation(groupId) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/group_invitations/$(groupId + '_' + request.auth.uid));
+    }
+
     function groupMemberRole(groupId) {
       return get(/databases/$(database)/documents/groups/$(groupId)/members/$(request.auth.uid)).data.role;
     }
@@ -241,10 +255,17 @@ service cloud.firestore {
       allow delete: if isSignedIn() && request.auth.uid in resource.data.uids;
     }
 
-    // Gruppen. Nur Mitglieder dürfen lesen, nur Admins dürfen bearbeiten/
-    // löschen. id/created_by/created_at sind nach dem Anlegen unveränderlich.
+    // Gruppen. Mitglieder dürfen lesen, ebenso ein Nutzer mit einer noch
+    // offenen Einladung zu genau dieser Gruppe - ausschließlich für die
+    // Einladungs-Vorschau (Name/Bild) in GroupInvitationsScreen, bevor die
+    // Einladung angenommen wurde (`groups/{groupId}` ist ein einzelnes,
+    // vollständig bekanntes Dokument, kein Listing - die sonst in diesem
+    // Projekt wiederholt aufgetretene "Query nicht beweisbar"-Problematik
+    // betrifft nur list-Operationen, siehe hasOpenInvitation() oben). Nur
+    // Admins dürfen bearbeiten/löschen. id/created_by/created_at sind nach
+    // dem Anlegen unveränderlich.
     match /groups/{groupId} {
-      allow read: if isGroupMember(groupId);
+      allow read: if isGroupMember(groupId) || hasOpenInvitation(groupId);
 
       allow create: if isSignedIn() && request.auth.uid == request.resource.data.created_by;
 

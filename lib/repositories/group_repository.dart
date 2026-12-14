@@ -179,12 +179,13 @@ class GroupRepository {
   /// zurückbleibende, verwaiste Einladung später angenommen, entstünde eine
   /// Mitgliedschaft in der bereits gelöschten Gruppe - die `members`-Create-
   /// Rule prüft nur `exists(group_invitations/...)`, nicht die Existenz der
-  /// Gruppe selbst. Eine naheliegende clientseitige Absicherung
-  /// (`GroupService.acceptInvitation` liest vorher `getGroup(groupId)`) ist
-  /// blockiert: `groups/{groupId}` ist nur für aktuelle Mitglieder lesbar,
-  /// ein Eingeladener kann die Gruppe also schon heute nicht lesen, bevor er
-  /// beigetreten ist - ein separater, umfassenderer, hier nicht behobener
-  /// Befund in der bestehenden Einladungs-UI.
+  /// Gruppe selbst. Seit dem Invitee-Preview-Fix (`groups/{groupId}` read
+  /// erlaubt zusätzlich `hasOpenInvitation(groupId)`, siehe `firestore.rules`)
+  /// könnte `GroupService.acceptInvitation` diesen Fall clientseitig per
+  /// vorherigem `getGroup(groupId)` erkennen (liefert für eine gelöschte
+  /// Gruppe `null`, statt wie zuvor pauschal `permission-denied` für JEDEN
+  /// Eingeladenen) - das ist hier bewusst NICHT umgesetzt, da außerhalb des
+  /// Scopes dieser Änderung; weiterhin ein separater, offener Befund.
   Future<void> deleteGroup(String groupId) async {
     final memberDocs = await _members(groupId).get();
 

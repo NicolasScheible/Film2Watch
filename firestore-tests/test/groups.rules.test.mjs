@@ -198,6 +198,42 @@ before(async () => {
     });
     await db.doc('groups/delgroup-e/members/alice').set({ uid: 'alice', role: 'admin', joined_at: now() });
     await db.doc('groups/delgroup-e/members/bob').set({ uid: 'bob', role: 'member', joined_at: now() });
+
+    // Fixtures für den Invitee-Preview-Bug (Bugfix: groups/{groupId} read
+    // erlaubte bisher ausschließlich isGroupMember(groupId) - ein
+    // Eingeladener konnte die Gruppe VOR Annahme der Einladung nicht lesen,
+    // wodurch GroupInvitationsScreen (liest groups/{groupId} für Name/Bild)
+    // für jede offene Einladung permission-denied bekam und die Kachel
+    // dadurch leer blieb. hasOpenInvitation(groupId) erlaubt jetzt
+    // zusätzlich das Lesen bei einer noch offenen, eindeutig an den
+    // authentifizierten Nutzer gerichteten Einladung (deterministische
+    // Dokument-ID "{groupId}_{uid}" - siehe firestore.rules).
+    await db.doc('groups/preview-g1').set({
+      id: 'preview-g1', name: 'Vorschau-Testgruppe', photo_url: null,
+      created_by: 'quinn', created_at: now(), updated_at: now(),
+    });
+    await db.doc('groups/preview-g1/members/quinn').set({ uid: 'quinn', role: 'admin', joined_at: now() });
+    await db.doc('groups/preview-g1/members/rachel').set({ uid: 'rachel', role: 'member', joined_at: now() });
+    await db.doc('group_invitations/preview-g1_sam').set({
+      groupId: 'preview-g1', inviterUid: 'quinn', inviteeUid: 'sam', createdAt: now(),
+    });
+
+    // Zweite, komplett unabhängige Gruppe: sam hat hier keine Einladung und
+    // ist kein Mitglied - belegt, dass eine Einladung zu preview-g1 keinen
+    // Lesezugriff auf andere Gruppen gewährt.
+    await db.doc('groups/preview-g2').set({
+      id: 'preview-g2', name: 'Fremde Gruppe', photo_url: null,
+      created_by: 'quinn', created_at: now(), updated_at: now(),
+    });
+    await db.doc('groups/preview-g2/members/quinn').set({ uid: 'quinn', role: 'admin', joined_at: now() });
+
+    // victor hatte eine Einladung, die bereits abgelehnt/gelöscht wurde
+    // (hier direkt nach dem Anlegen wieder gelöscht) - kein weiterer
+    // Vorschau-Zugriff danach.
+    await db.doc('group_invitations/preview-g1_victor').set({
+      groupId: 'preview-g1', inviterUid: 'quinn', inviteeUid: 'victor', createdAt: now(),
+    });
+    await db.doc('group_invitations/preview-g1_victor').delete();
   });
 });
 
@@ -236,6 +272,71 @@ describe('groups/{groupId}', () => {
   it('lehnt es ab, dass ein Nicht-Mitglied eine fremde Gruppe verändert', async () => {
     const db = testEnv.authenticatedContext('carol').firestore();
     await assertFails(db.doc('groups/g1').update({ name: 'Gehackt', updated_at: now() }));
+  });
+});
+
+// Bugfix: Invitee-Preview. GroupInvitationsScreen liest groups/{groupId},
+// um Name/Bild einer offenen Einladung anzuzeigen - das war bisher für
+// JEDEN Eingeladenen blockiert, weil groups/{groupId} read ausschließlich
+// isGroupMember(groupId) erlaubte. hasOpenInvitation(groupId) (siehe
+// firestore.rules) erlaubt das Lesen jetzt zusätzlich bei einer noch
+// offenen, eindeutig an den authentifizierten Nutzer gerichteten
+// Einladung. Siehe Fixtures oben (preview-g1/preview-g2/quinn/rachel/sam/
+// victor) für den Aufbau.
+describe('groups/{groupId} read - Invitee-Preview vor Annahme der Einladung', () => {
+  it('A) erlaubt einem Gruppenmitglied weiterhin das Lesen', async () => {
+    const db = testEnv.authenticatedContext('rachel').firestore();
+    await assertSucceeds(db.doc('groups/preview-g1').get());
+  });
+
+  it('B) erlaubt einem Eingeladenen mit gültiger offener Einladung das Lesen', async () => {
+    const db = testEnv.authenticatedContext('sam').firestore();
+    await assertSucceeds(db.doc('groups/preview-g1').get());
+  });
+
+  it('C) lehnt das Lesen ab, wenn weder Mitgliedschaft noch Einladung vorliegen', async () => {
+    const db = testEnv.authenticatedContext('tina').firestore();
+    await assertFails(db.doc('groups/preview-g1').get());
+  });
+
+  it('D) eine Einladung zu preview-g1 erlaubt nicht das Lesen von preview-g2', async () => {
+    const db = testEnv.authenticatedContext('sam').firestore();
+    await assertFails(db.doc('groups/preview-g2').get());
+  });
+
+  it('E) ein tatsächliches Mitglied (ohne verbleibendes Einladungsdokument) kann weiterhin lesen', async () => {
+    // rachel ist Mitglied und hat (wie im echten acceptInvitation()-Batch)
+    // kein group_invitations-Dokument mehr - Fixtures oben legen sie direkt
+    // als Mitglied an, ohne je eine Einladung für sie zu erzeugen.
+    const db = testEnv.authenticatedContext('rachel').firestore();
+    await assertSucceeds(db.doc('groups/preview-g1').get());
+    await testEnv.withSecurityRulesDisabled(async (context) => {
+      const invitation = await context.firestore().doc('group_invitations/preview-g1_rachel').get();
+      if (invitation.exists) throw new Error('Testannahme verletzt: rachel sollte keine Einladung haben.');
+    });
+  });
+
+  it('F) nach Ablehnen/Löschen der Einladung ist kein weiterer Vorschau-Zugriff möglich', async () => {
+    const db = testEnv.authenticatedContext('victor').firestore();
+    await assertFails(db.doc('groups/preview-g1').get());
+  });
+
+  it('G) ein Fremder kann sich keine Einladung ausstellen, um sich Lesezugriff zu verschaffen', async () => {
+    const db = testEnv.authenticatedContext('walter').firestore();
+    await assertFails(
+      db.doc('group_invitations/preview-g1_walter').set({
+        groupId: 'preview-g1',
+        inviterUid: 'walter',
+        inviteeUid: 'walter',
+        createdAt: now(),
+      }),
+    );
+    await assertFails(db.doc('groups/preview-g1').get());
+  });
+
+  it('H) ein Fremder kann die Gruppen-Collection nicht pauschal auflisten, um Daten abzugreifen', async () => {
+    const db = testEnv.authenticatedContext('walter').firestore();
+    await assertFails(db.collection('groups').get());
   });
 });
 
