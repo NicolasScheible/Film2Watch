@@ -187,6 +187,16 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // Idempotenz-Claims für `group_membership_counts` (Audit-Befund, siehe
+    // README "Datenmodell (Gruppen)" - inzwischen behoben): pro Cloud-
+    // Function-Trigger-Event (`context.eventId`) genau ein Dokument, damit
+    // eine erneute Zustellung desselben Events den Zähler nicht doppelt
+    // ändert. Reines internes Server-Implementierungsdetail ohne jeden
+    // fachlichen Wert für einen Client - weder lesbar noch schreibbar.
+    match /group_membership_count_claims/{eventId} {
+      allow read, write: if false;
+    }
+
     // Freundescode-Eindeutigkeits-Lookup (code -> uid). Jeder authentifizierte
     // User darf prüfen, ob ein Code existiert, aber nur seinen eigenen Code
     // anlegen und niemals fremde Einträge verändern oder löschen.

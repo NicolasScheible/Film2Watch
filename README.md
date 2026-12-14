@@ -298,8 +298,8 @@ bisher nirgends verwendete, neue Architektur (bislang schreibt der Client immer 
 Firestore, abgesichert durch Security Rules), die bewusst nicht ohne erneute Rücksprache eingeführt
 wird.
 
-**Audit-Befund (BESTÄTIGT): `applyMembershipCountDelta` ist nicht idempotent gegen eine erneute
-Zustellung desselben Trigger-Events.** Cloud Functions v1 (hier verwendet, siehe
+**Audit-Befund (BESTÄTIGT) – BEHOBEN: `applyMembershipCountDelta` war nicht idempotent gegen eine
+erneute Zustellung desselben Trigger-Events.** Cloud Functions v1 (hier verwendet, siehe
 `functions/package.json`) liefert Hintergrund-Trigger wie `onGroupMemberWritten` laut
 Google-Dokumentation „at-least-once" aus – nach einem transienten Fehler oder Timeout kann
 dasselbe zugrunde liegende Create-/Delete-Event theoretisch ein zweites Mal ausgeliefert werden.
@@ -308,26 +308,63 @@ Anders als die übrigen zustandsverändernden Trigger-Funktionen in diesem Repos
 bekannten Dokumentpfad, von Natur aus idempotent; `evaluateMatch`: Transaktion mit
 Existenz-Check vor dem Schreiben; `updateUserGenrePreferences`: vollständiger Rescan statt
 inkrementeller Fortschreibung; die Benachrichtigungs-Functions: expliziter Transaktions-Claim via
-`claimNotification`) verwendet `applyMembershipCountDelta`
+`claimNotification`) verwendete `applyMembershipCountDelta`
 (`functions/groupMembershipCount.js`) bewusst `FieldValue.increment()` ohne Transaktion, ohne
 Existenz-Check und ohne jedes Event-Identifikator-Argument. `FieldValue.increment()` ist zwar
-atomar gegen **gleichzeitige** Aufrufe (eine echte Firestore-Garantie), schützt aber nicht gegen
-eine **erneute** Zustellung **desselben** Events – jeder Aufruf addiert den Delta bedingungslos,
-ohne zwischen „schon verarbeitet" und „neu" unterscheiden zu können. Empirisch nachgewiesen durch
-einen dedizierten Test in `functions/test/groupMembershipCount.test.mjs`
-(`describe('... - Audit: Doppelzustellung')`), der `applyMembershipCountDelta` zweimal mit
-identischem Delta direkt aufruft (der Functions-Emulator liefert ein Event nie zweimal aus – eine
-echte Doppelzustellung ist ausschließlich ein Produktions-Verhalten von Cloud Functions v1
-selbst, daher der direkte Aufruf der exportierten Funktion statt eines simulierten
-Firestore-Writes). **Mögliche Auswirkung:** eine seltene doppelte Zustellung ließe den
-§15-Zähler dauerhaft (nicht nur kurzzeitig wie bei der oben beschriebenen Race Condition) um 1
-von der tatsächlichen Mitgliederzahl abweichen – je nach betroffenem Event-Typ entweder zu hoch
-(ein Free-User würde fälschlich eine neue Gruppe verweigert bekommen) oder zu niedrig (ein
-Free-User könnte das Limit um eine Gruppe überschreiten). Ein möglicher, in diesem Schritt
-**bewusst nicht umgesetzter** Reparaturansatz: ein Transaktions-Claim über die Event-ID
-(`context.eventId`, von Cloud Functions v1 für jeden Trigger-Aufruf bereitgestellt), analog zum
-bestehenden `claimNotification`-Muster – das wäre eine Änderung an produktivem Cloud-Functions-Code
-und wird daher nicht ohne Rücksprache vorgenommen.
+atomar gegen **gleichzeitige** Aufrufe (eine echte Firestore-Garantie), schützte aber nicht gegen
+eine **erneute** Zustellung **desselben** Events – jeder Aufruf hätte den Delta bedingungslos
+addiert, ohne zwischen „schon verarbeitet" und „neu" unterscheiden zu können. Empirisch
+nachgewiesen durch einen direkten Aufruf der exportierten Funktion (der Functions-Emulator liefert
+ein Event nie zweimal aus – eine echte Doppelzustellung ist ausschließlich ein
+Produktions-Verhalten von Cloud Functions v1 selbst). **Mögliche Auswirkung (vor der Behebung):**
+eine seltene doppelte Zustellung hätte den §15-Zähler dauerhaft (nicht nur kurzzeitig wie bei der
+oben beschriebenen Race Condition) um 1 von der tatsächlichen Mitgliederzahl abweichen lassen – je
+nach betroffenem Event-Typ entweder zu hoch (ein Free-User würde fälschlich eine neue Gruppe
+verweigert bekommen) oder zu niedrig (ein Free-User könnte das Limit um eine Gruppe
+überschreiten).
+
+**Fix – Transaktions-Claim über `context.eventId`:** `applyMembershipCountDelta` verlangt jetzt
+zwingend die auslösende `eventId` des Cloud-Function-Triggers (`onGroupMemberWritten` übergibt
+`context.eventId`) und koppelt einen Claim an genau dieser Event-ID atomar an die Zähleränderung –
+analog zum bestehenden `claimNotification`-Muster, aber mit einem eigenen Dokument statt eines
+Feldes auf dem Zieldokument: beim Löschen einer Mitgliedschaft existiert das
+`groups/{groupId}/members/{memberUid}`-Dokument zum Zeitpunkt des Triggers bereits nicht mehr, ein
+Claim-Feld könnte dort also nicht mehr gesetzt werden. Neue, ausschließlich serverseitig gepflegte
+Collection `group_membership_count_claims/{eventId}` (Firestore Rule `allow read, write: if false`
+– für Clients vollständig unzugänglich, analog zu `group_membership_counts`/`premium_status`; durch
+2 neue Firestore-Rules-Tests abgesichert). Innerhalb einer einzigen `runTransaction()` wird zuerst
+geprüft, ob für diese `eventId` bereits ein Claim existiert; wenn ja, endet die Transaktion ohne
+weitere Änderung, wenn nein, werden Claim-Dokument UND `FieldValue.increment()` auf den Zähler in
+derselben Transaktion committet. Das macht beide Fälle robust:
+- **Zwei parallele Zustellungen desselben Events:** Firestore-Transaktionen lösen einen
+  Lese-Schreib-Konflikt auf, indem die zweite, später committende Transaktion automatisch mit
+  einem frischen Read wiederholt wird (Standardverhalten von `runTransaction`) – beim erneuten
+  Lesen existiert der Claim dann bereits, die Wiederholung endet ohne weitere Zähleränderung.
+- **Fehler während der Transaktion / Retry danach:** Claim und Zähleränderung sind Teil derselben
+  Transaktion – schlägt sie fehl, wird WEDER der Claim noch die Zähleränderung committet. Ein
+  fehlgeschlagener Versuch kann ein Event also nie fälschlich als „verarbeitet" markieren; eine
+  spätere erneute Zustellung (gleiche `eventId`) wird beim nächsten Versuch korrekt nachgeholt.
+
+Verifiziert durch 5 neue, direkt gegen die exportierte Funktion laufende Tests in
+`functions/test/groupMembershipCount.test.mjs` (dieselbe eventId sequenziell/parallel zweimal
+angewendet ändert den Zähler nur einmal; zwei unterschiedliche Events werden beide gezählt; ein
+simulierter Transaktionsfehler hinterlässt weder Claim noch Zähleränderung, ein Retry mit
+derselben eventId holt es danach korrekt nach; ein fehlendes Counter-Dokument wird weiterhin wie
+bisher bei 0 initialisiert) sowie einem zusätzlichen End-to-End-Test über den echten Trigger (zwei
+Mitgliedschaften werden parallel per Batch gelöscht – wie bei `GroupRepository.deleteGroup()` –
+und jeder betroffene Zähler sinkt exakt einmal, keine Doppelzählung). Die fachliche Zählerlogik
+selbst (+1 bei Anlegen, −1 bei Löschen, 0 bei reiner Rollenänderung) ist dabei unverändert.
+
+**Aufbewahrung der Claim-Dokumente:** `group_membership_count_claims` wächst unbegrenzt (ein
+Dokument pro jemals verarbeitetem Mitgliedschafts-Create/Delete) – bewusst **keine** eigene
+Lösch-Logik in diesem Schritt eingeführt, da eine zu früh gelöschte Claim das genau zu
+verhindernde Risiko (doppelte Zählung bei einer ungewöhnlich späten Zustellung) wieder öffnen
+würde. Eine zum bestehenden System passende, sichere Strategie wäre eine serverseitig
+konfigurierte [Firestore-TTL-Policy](https://firebase.google.com/docs/firestore/ttl) auf
+`processed_at` mit einer gegenüber dem realistischen Redelivery-Fenster von Cloud Functions v1
+großzügigen Frist (z. B. 30 Tage) – eine reine Infrastruktur-Konfiguration ohne eigenen
+Lösch-Code, die die Idempotenz nicht gefährdet, da sie weit außerhalb jedes plausiblen
+Retry-Zeitraums greift. Nicht Teil dieses Schritts.
 
 **„Meine Gruppen"** (`GroupRepository.watchMyGroups`) liest die eigenen groupIds aus dem sicheren
 User-Group-Index `users/{uid}/groups/{groupId}` (siehe „Architekturentscheidung" oben) und lädt

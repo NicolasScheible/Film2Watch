@@ -182,6 +182,7 @@ exports.onGroupMemberWritten = functions.firestore
         firestore,
         uid: memberUid,
         delta: existsAfter ? 1 : -1,
+        eventId: context.eventId,
       });
     } catch (error) {
       functions.logger.error('Gruppen-Mitgliedschaftszähler fehlgeschlagen', {

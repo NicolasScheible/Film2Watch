@@ -622,3 +622,23 @@ describe('group_membership_counts/{uid}', () => {
     await assertFails(db.doc('group_membership_counts/erin').set({ count: 0 }));
   });
 });
+
+// Idempotenz-Claims für `group_membership_counts` (Audit-Befund, siehe
+// README "Datenmodell (Gruppen)" - inzwischen behoben über
+// `functions/groupMembershipCount.js`). Reines internes
+// Server-Implementierungsdetail ohne jeden fachlichen Wert für einen
+// Client - analog zu `group_membership_counts` selbst vollständig
+// client-unzugänglich.
+describe('group_membership_count_claims/{eventId}', () => {
+  it('lehnt jeden clientseitigen Lesezugriff ab, auch auf einen eigenen Claim', async () => {
+    const db = testEnv.authenticatedContext('erin').firestore();
+    await assertFails(db.doc('group_membership_count_claims/evt-1').get());
+  });
+
+  it('lehnt jeden clientseitigen Schreibzugriff ab', async () => {
+    const db = testEnv.authenticatedContext('erin').firestore();
+    await assertFails(
+      db.doc('group_membership_count_claims/evt-1').set({ uid: 'erin', delta: 1 }),
+    );
+  });
+});

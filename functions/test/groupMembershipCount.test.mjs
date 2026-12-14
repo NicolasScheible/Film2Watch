@@ -50,6 +50,10 @@ function countRef(uid) {
   return db.doc(`group_membership_counts/${uid}`);
 }
 
+function claimRef(eventId) {
+  return db.doc(`group_membership_count_claims/${eventId}`);
+}
+
 /**
  * Wartet, bis der (asynchrone) Zähler den erwarteten Wert erreicht hat.
  * Bewusst großzügigerer Standard-Timeout als bei `waitForMatch`/
@@ -131,49 +135,131 @@ describe('onGroupMemberWritten (§15-Gruppen-Limit-Zähler)', () => {
   });
 });
 
-// Audit-Befund (Abschlussaudit §15/Cloud-Functions): `onGroupMemberWritten`
+// Audit-Befund (Abschlussaudit §15/Cloud-Functions) - BEHOBEN: `onGroupMemberWritten`
 // (Cloud Functions v1, "at-least-once"-Zustellung laut Google-Dokumentation)
 // kann für dasselbe zugrunde liegende Create-/Delete-Event theoretisch
-// MEHRFACH ausgeführt werden (Retry nach Timeout/transientem Fehler). Anders
-// als `applyUserGroupIndexEntry` (set()/delete() auf einem vollständig
-// bekannten Dokumentpfad - von Natur aus idempotent) oder `markGroupAsSwiped`
-// (ebenfalls set() auf bekanntem Pfad) verwendet `applyMembershipCountDelta`
-// bewusst `FieldValue.increment()`, das zwar GEGEN GLEICHZEITIGE Aufrufe
-// atomar ist (siehe Doc-Kommentar in groupMembershipCount.js), aber KEINEN
-// Schutz gegen eine erneute Zustellung DESSELBEN Events bietet: die Funktion
-// erhält kein Event-/Idempotenz-Schlüssel-Argument, mit dem sie "schon
-// gesehen" von "neu" unterscheiden könnte - jeder Aufruf addiert den Delta
-// bedingungslos. Dieser Test weist das direkt an der echten, exportierten
-// Funktion nach (keine künstliche Doppelzustellung über den Functions-
-// Emulator simulierbar - der liefert ein Event nie zweimal aus; das ist ein
-// Produktions-Verhalten von Cloud Functions v1 selbst, kein Emulator-
-// Verhalten). Potenzielle Auswirkung: eine seltene doppelte Zustellung
-// ließe den §15-Zähler dauerhaft um 1 von der tatsächlichen Mitgliederzahl
-// abweichen - je nach betroffenem Event-Typ entweder zu hoch (Free-User wird
-// fälschlich eine neue Gruppe verweigert) oder zu niedrig (Free-User kann
-// das Limit um eine Gruppe überschreiten). Bewusst NICHT in diesem Schritt
-// behoben (Audit, keine vorschnelle Implementierung) - siehe README für die
-// Klassifizierung und einen möglichen Reparaturansatz (z. B. ein
-// Transaktions-Claim über die Event-ID, analog zu `claimNotification`).
-describe('onGroupMemberWritten (§15-Gruppen-Limit-Zähler) - Audit: Doppelzustellung', () => {
-  it('BESTÄTIGT: applyMembershipCountDelta ist nicht idempotent gegen eine erneute Zustellung desselben Events', async () => {
-    const uid = `audit-dup-${randomUUID()}`;
+// MEHRFACH ausgeführt werden (Retry nach Timeout/transientem Fehler).
+// `applyMembershipCountDelta` verlangt seitdem zwingend die auslösende
+// `eventId` (`context.eventId`) und koppelt einen Transaktions-Claim
+// (`group_membership_count_claims/{eventId}`) atomar an die Zähleränderung -
+// siehe Doc-Kommentar in `groupMembershipCount.js` und README "Datenmodell
+// (Gruppen)" für die vollständige Herleitung. Die folgenden Tests weisen die
+// Idempotenz direkt an der exportierten Funktion nach (ein Functions-
+// Emulator liefert ein Event nie zweimal aus - eine echte Doppelzustellung
+// ist ausschließlich ein Produktions-Verhalten von Cloud Functions v1
+// selbst, daher der direkte Aufruf statt eines simulierten Firestore-Writes).
+describe('applyMembershipCountDelta - Idempotenz-Fix (Transaktions-Claim über context.eventId)', () => {
+  it('dieselbe eventId zweimal (sequenziell) ausgeführt verändert den Zähler nur einmal', async () => {
+    const uid = `audit-dup-seq-${randomUUID()}`;
+    const eventId = `evt-${randomUUID()}`;
 
-    // Simuliert zwei Zustellungen DESSELBEN Create-Events (gleicher Delta,
-    // keine zweite echte Mitgliedschaft) - exakt das, was eine "at-least-
-    // once"-Wiederholung durch die Cloud-Functions-Infrastruktur wäre.
-    await applyMembershipCountDelta({ firestore: db, uid, delta: 1 });
-    await applyMembershipCountDelta({ firestore: db, uid, delta: 1 });
+    await applyMembershipCountDelta({ firestore: db, uid, delta: 1, eventId });
+    await applyMembershipCountDelta({ firestore: db, uid, delta: 1, eventId });
 
     const snap = await countRef(uid).get();
-    // Tatsächliche Mitgliederzahl ist 1 (nur eine echte Mitgliedschaft wurde
-    // je angelegt) - der Zähler steht aber bei 2, weil die Funktion die
-    // doppelte Zustellung nicht erkennen kann. assert.equal (nicht
-    // assert.notEqual) macht den Fehler absichtlich sichtbar: schlägt dieser
-    // Test künftig fehl, weil der Zähler korrekt bei 1 steht, wurde die
-    // Idempotenz zwischenzeitlich nachgerüstet - dann ist dieser
-    // Audit-Befund behoben und dieser Test (inkl. Kommentar) sollte entfernt
-    // oder umgekehrt werden.
-    assert.equal(snap.data()?.count, 2, 'Erwartete, bestätigte Diskrepanz: Zähler=2 statt tatsächlich 1 Mitgliedschaft');
+    assert.equal(snap.data()?.count, 1, 'Eine erneute Zustellung derselben eventId darf den Zähler nicht nochmal ändern');
+  });
+
+  it('dieselbe eventId mehrfach parallel ausgeführt verändert den Zähler nur einmal', async () => {
+    const uid = `audit-dup-par-${randomUUID()}`;
+    const eventId = `evt-${randomUUID()}`;
+
+    await Promise.all([
+      applyMembershipCountDelta({ firestore: db, uid, delta: 1, eventId }),
+      applyMembershipCountDelta({ firestore: db, uid, delta: 1, eventId }),
+      applyMembershipCountDelta({ firestore: db, uid, delta: 1, eventId }),
+    ]);
+
+    const snap = await countRef(uid).get();
+    assert.equal(snap.data()?.count, 1, 'Mehrere gleichzeitige Zustellungen derselben eventId dürfen den Zähler nur einmal ändern');
+  });
+
+  it('zwei unterschiedliche Events für denselben User werden beide korrekt verarbeitet', async () => {
+    const uid = `audit-two-events-${randomUUID()}`;
+
+    await applyMembershipCountDelta({ firestore: db, uid, delta: 1, eventId: `evt-${randomUUID()}` });
+    await applyMembershipCountDelta({ firestore: db, uid, delta: 1, eventId: `evt-${randomUUID()}` });
+
+    const snap = await countRef(uid).get();
+    assert.equal(snap.data()?.count, 2, 'Zwei unterschiedliche Events müssen beide zu einer Zähleränderung führen');
+  });
+
+  it('ein fehlgeschlagener Versuch markiert das Event nicht als verarbeitet - ein Retry mit derselben eventId wird korrekt nachgeholt', async () => {
+    const uid = `audit-retry-${randomUUID()}`;
+    const eventId = `evt-${randomUUID()}`;
+
+    // Simuliert einen fehlgeschlagenen ersten Zustellversuch (z. B. ein
+    // Netzwerkfehler mitten in der Transaktion): nur `runTransaction` schlägt
+    // fehl, `doc()` wird unverändert an die echte Firestore-Instanz
+    // durchgereicht, damit ein späterer, echter Versuch auf demselben
+    // Zustand aufsetzt.
+    const failingFirestore = {
+      doc: (path) => db.doc(path),
+      runTransaction: () => Promise.reject(new Error('simulierter Transaktionsfehler')),
+    };
+
+    await assert.rejects(
+      applyMembershipCountDelta({ firestore: failingFirestore, uid, delta: 1, eventId }),
+    );
+
+    // Nach dem fehlgeschlagenen Versuch darf weder der Zähler noch der Claim
+    // existieren - Claim und Zähleränderung sind Teil derselben Transaktion,
+    // ein Fehlschlag darf also nie fälschlich als "verarbeitet" markiert sein.
+    const countAfterFailure = await countRef(uid).get();
+    assert.equal(countAfterFailure.exists, false, 'Ein fehlgeschlagener Versuch darf den Zähler nicht anlegen');
+    const claimAfterFailure = await claimRef(eventId).get();
+    assert.equal(claimAfterFailure.exists, false, 'Ein fehlgeschlagener Versuch darf den Claim nicht anlegen');
+
+    // Retry mit identischer eventId - genau das, was eine erneute Cloud-
+    // Functions-Zustellung nach einem Fehlschlag wäre.
+    await applyMembershipCountDelta({ firestore: db, uid, delta: 1, eventId });
+
+    const countAfterRetry = await countRef(uid).get();
+    assert.equal(countAfterRetry.data()?.count, 1, 'Der Retry mit derselben eventId muss das Delta zuverlässig genau einmal anwenden');
+  });
+
+  it('ein noch nicht existierendes Counter-Dokument wird wie bisher bei 0 initialisiert', async () => {
+    const uid = `audit-missing-doc-${randomUUID()}`;
+    const eventId = `evt-${randomUUID()}`;
+
+    const before = await countRef(uid).get();
+    assert.equal(before.exists, false);
+
+    await applyMembershipCountDelta({ firestore: db, uid, delta: 1, eventId });
+
+    const after = await countRef(uid).get();
+    assert.equal(after.data()?.count, 1, 'Ein fehlendes Dokument wird weiterhin wie bisher bei 0 initialisiert und dann erhöht');
+  });
+});
+
+describe('onGroupMemberWritten - Gruppenlöschung verursacht keine Doppelzählung', () => {
+  it('paralleles Löschen mehrerer Mitgliedschaften verringert jeden betroffenen Zähler exakt einmal', async () => {
+    const suffix = Date.now();
+    const groupId = `countgroup-delete-${suffix}`;
+    const uid1 = `erin-${randomUUID()}`;
+    const uid2 = `frank-${randomUUID()}`;
+    await createGroupDoc(groupId, uid1);
+
+    const member1Ref = db.doc(`groups/${groupId}/members/${uid1}`);
+    const member2Ref = db.doc(`groups/${groupId}/members/${uid2}`);
+    await member1Ref.set({ uid: uid1, role: 'admin', joined_at: now() });
+    await member2Ref.set({ uid: uid2, role: 'member', joined_at: now() });
+
+    await waitForCount(uid1, 1);
+    await waitForCount(uid2, 1);
+
+    // Simuliert GroupRepository.deleteGroup(): members + Gruppendokument
+    // werden in einem Batch gelöscht - für jedes gelöschte Mitgliedsdokument
+    // feuert `onGroupMemberWritten` unabhängig mit seiner eigenen eventId.
+    const batch = db.batch();
+    batch.delete(member1Ref);
+    batch.delete(member2Ref);
+    batch.delete(db.doc(`groups/${groupId}`));
+    await batch.commit();
+
+    const snap1 = await waitForCount(uid1, 0);
+    const snap2 = await waitForCount(uid2, 0);
+    assert.equal(snap1.data()?.count, 0);
+    assert.equal(snap2.data()?.count, 0);
   });
 });

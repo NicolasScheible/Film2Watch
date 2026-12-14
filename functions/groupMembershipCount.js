@@ -22,13 +22,6 @@ const { FieldValue } = require('firebase-admin/firestore');
  * (Anlegen/Löschen ändert die tatsächliche Anzahl der Gruppen, ein Update
  * der Rolle nicht).
  *
- * `FieldValue.increment()` mit `set(..., {merge: true})` ist bei einem noch
- * nicht existierenden Dokument sicher (initialisiert bei 0) und - wichtiger -
- * bei gleichzeitigen Aufrufen (mehrere Mitgliedschaften desselben Users
- * werden parallel anlegt/gelöscht) atomar auf Firestore-Ebene: kein manuelles
- * Read-Modify-Write, das sich bei einer Race Condition gegenseitig
- * überschreiben könnte.
- *
  * Die serverseitige Firestore-Rule `groupMembershipCount()` liest diesen
  * Zähler synchron beim Anlegen einer neuen Mitgliedschaft - da dieser
  * Trigger asynchron NACH dem eigentlichen Schreibvorgang läuft, gibt es ein
@@ -40,13 +33,55 @@ const { FieldValue } = require('firebase-admin/firestore');
  * 4. Gruppe wirksam, da die reale Nutzerinteraktion immer deutlich langsamer
  * ist als die Trigger-Verarbeitung.
  *
- * @param {{ firestore: FirebaseFirestore.Firestore, uid: string, delta: 1 | -1 }} params
+ * Idempotenz gegen die "at-least-once"-Zustellung von Cloud Functions v1
+ * (Audit-Befund, siehe README "Datenmodell (Gruppen)" - inzwischen behoben):
+ * jeder Aufruf MUSS die auslösende [eventId] des Cloud-Function-Triggers
+ * mitgeben (`context.eventId`, pro Trigger-Invocation eindeutig - auch bei
+ * einer erneuten Zustellung DESSELBEN zugrunde liegenden Events identisch).
+ * Claim (ob dieses Event schon verarbeitet wurde) und Zähleränderung laufen
+ * in EINER gemeinsamen Transaktion: `group_membership_count_claims/{eventId}`
+ * wird genau einmal angelegt, zusammen mit dem `FieldValue.increment()` auf
+ * den Zähler. Firestore-Transaktionen sind bei einem Lese-Schreib-Konflikt
+ * (zwei parallele Zustellungen desselben Events lesen beide "Claim existiert
+ * noch nicht") nicht beide erfolgreich: der zuerst committende Versuch
+ * gewinnt, der zweite erkennt beim Commit den zwischenzeitlich geänderten
+ * Claim und wiederholt die Transaktion automatisch (Standardverhalten von
+ * `runTransaction`) - beim erneuten Lesen existiert der Claim dann bereits,
+ * die Transaktion endet ohne weitere Zähleränderung. Schlägt die Transaktion
+ * fehl (Netzwerkfehler, Kontention über alle Retries hinaus), wird WEDER der
+ * Claim noch die Zähleränderung committet (beides ist Teil derselben
+ * Transaktion) - ein fehlgeschlagener Versuch kann also nie fälschlich als
+ * "schon verarbeitet" markiert werden; eine spätere erneute Zustellung
+ * desselben Events (gleiche eventId) wird dann korrekt nachgeholt.
+ *
+ * Bewusst EIN separates Claim-Dokument pro Event statt eines Feldes auf dem
+ * `groups/{groupId}/members/{memberUid}`-Dokument selbst (wie beim
+ * bestehenden `claimNotification`-Muster): beim Löschen einer Mitgliedschaft
+ * existiert dieses Dokument zum Zeitpunkt des Triggers bereits nicht mehr,
+ * ein Feld könnte dort also nicht mehr gesetzt werden.
+ *
+ * `group_membership_count_claims/{eventId}` wächst unbegrenzt (ein Dokument
+ * pro jemals verarbeitetem Mitgliedschafts-Create/Delete) - siehe README für
+ * die bewusst nicht in diesem Schritt umgesetzte Aufbewahrungsstrategie
+ * (Firestore-TTL-Policy statt eigener Lösch-Logik).
+ *
+ * @param {{ firestore: FirebaseFirestore.Firestore, uid: string, delta: 1 | -1, eventId: string }} params
  */
-async function applyMembershipCountDelta({ firestore, uid, delta }) {
-  await firestore.doc(`group_membership_counts/${uid}`).set(
-    { count: FieldValue.increment(delta) },
-    { merge: true },
-  );
+async function applyMembershipCountDelta({ firestore, uid, delta, eventId }) {
+  if (!eventId) {
+    throw new Error('applyMembershipCountDelta: eventId ist erforderlich (Idempotenz-Claim)');
+  }
+
+  const claimRef = firestore.doc(`group_membership_count_claims/${eventId}`);
+  const countRef = firestore.doc(`group_membership_counts/${uid}`);
+
+  await firestore.runTransaction(async (transaction) => {
+    const claimSnap = await transaction.get(claimRef);
+    if (claimSnap.exists) return;
+
+    transaction.set(claimRef, { uid, delta, processed_at: FieldValue.serverTimestamp() });
+    transaction.set(countRef, { count: FieldValue.increment(delta) }, { merge: true });
+  });
 }
 
 module.exports = { applyMembershipCountDelta };
