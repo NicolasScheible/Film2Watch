@@ -80,8 +80,8 @@ class GroupRepository {
   /// aus dem sicheren [_userGroupIndex] und lädt anschließend die
   /// tatsächlichen Gruppendokumente. Ersetzt die zuvor genutzte, unter den
   /// echten Firestore Security Rules nicht funktionsfähige
-  /// Collection-Group-Query (siehe README, "Vorbestehender technischer
-  /// Befund: watchMyGroups()/myGroupCount()").
+  /// Collection-Group-Query (siehe README, "Architekturentscheidung:
+  /// User-Group-Index users/{uid}/groups/{groupId}").
   Stream<List<Group>> watchMyGroups(String uid) {
     return _userGroupIndex(uid).snapshots().asyncMap((snapshot) async {
       final groupIds = snapshot.docs.map((doc) => doc.id).toSet();

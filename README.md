@@ -276,12 +276,14 @@ einer Einladung als `member`) und lehnt ab, wenn ein Free-User bereits 3 Gruppen
 umgehen.
 
 `GroupService.createGroup`/`GroupService.acceptInvitation` prüfen zusätzlich clientseitig vorab
-über eine **live**, exakte Aggregations-Query (`GroupRepository.myGroupCount`, `collectionGroup
-('members').where('uid', ...).count()`) und werfen bei Überschreitung eine verständliche
-`GroupActionException` – rein für eine sofortige, korrekte Fehlermeldung ohne auf den
-asynchronen Server-Zähler zu warten. Die tatsächliche, sicherheitsrelevante Durchsetzung bleibt
-unabhängig davon immer serverseitig über die Firestore Rule (niemals nur clientseitig geprüft,
-analog zu `SwipeService.superSwipeMovie`/Super Swipe).
+über eine **live**, exakte Zählung (`GroupRepository.myGroupCount`, `.count()` auf den eigenen,
+sicheren User-Group-Index `users/{uid}/groups` – siehe „Architekturentscheidung" oben; ursprünglich
+eine `collectionGroup('members').where('uid', ...).count()`-Query, die unter den echten Firestore
+Rules strukturell nicht funktionierte und durch den Index ersetzt wurde) und werfen bei
+Überschreitung eine verständliche `GroupActionException` – rein für eine sofortige, korrekte
+Fehlermeldung ohne auf den asynchronen Server-Zähler zu warten. Die tatsächliche,
+sicherheitsrelevante Durchsetzung bleibt unabhängig davon immer serverseitig über die Firestore
+Rule (niemals nur clientseitig geprüft, analog zu `SwipeService.superSwipeMovie`/Super Swipe).
 
 **Race Conditions bei paralleler Gruppenerstellung:** Da `onGroupMemberWritten` asynchron NACH dem
 eigentlichen Schreibvorgang läuft, gibt es ein eng begrenztes Zeitfenster, in dem mehrere nahezu
@@ -296,10 +298,15 @@ bisher nirgends verwendete, neue Architektur (bislang schreibt der Client immer 
 Firestore, abgesichert durch Security Rules), die bewusst nicht ohne erneute Rücksprache eingeführt
 wird.
 
-**„Meine Gruppen"** wird über eine Collection-Group-Query auf `members` (`where uid ==
-meineUid`) gelöst statt über ein redundantes `member_uids`-Array auf dem Gruppendokument, das
-bei jedem Join/Leave synchron gehalten werden müsste. Dafür ist ein Index nötig
-(`firestore.indexes.json`, siehe „Offene externe Konfiguration").
+**„Meine Gruppen"** (`GroupRepository.watchMyGroups`) liest die eigenen groupIds aus dem sicheren
+User-Group-Index `users/{uid}/groups/{groupId}` (siehe „Architekturentscheidung" oben) und lädt
+anschließend die einzelnen Gruppendokumente per `get()` – statt, wie ursprünglich umgesetzt, über
+eine Collection-Group-Query auf `members` (`where uid == meineUid`), die unter den echten
+Firestore Rules pauschal mit `permission-denied` abgelehnt wurde und durch den Index ersetzt
+wurde. Kein redundantes `member_uids`-Array auf dem Gruppendokument nötig, das bei jedem Join/Leave
+synchron gehalten werden müsste. Anders als bei der ursprünglichen Collection-Group-Query ist dafür
+**kein** zusätzlicher Firestore-Index mehr nötig – `users/{uid}/groups` ist eine normale,
+pfad-fixierte Subcollection ohne zusätzliches Sortier-/Filterfeld.
 
 **Admin-Struktur beim Verlassen:** Ein Admin kann eine Gruppe mit weiteren Mitgliedern nicht
 einfach verlassen – er muss zuerst per „Admin übertragen" ein anderes Mitglied zum Admin machen
@@ -320,10 +327,31 @@ ist (und bleibt) technisch nicht möglich. `firestore.rules` wurde dafür **nich
 Verbleibender, bewusst nicht in diesem Schritt behobener Nebeneffekt: wird eine solche verwaiste
 Einladung später angenommen, entstünde eine Mitgliedschaft in einer bereits gelöschten Gruppe (die
 `members`-Create-Rule prüft nur `exists(group_invitations/...)`, nicht die Existenz der Gruppe
-selbst) – eine clientseitige Absicherung dagegen ist blockiert, weil die Einladungs-UI den
-eingeladenen User vorab ohnehin schon nicht als Mitglied lesen lässt (`groups/{groupId}` ist nur
-für aktuelle Mitglieder lesbar) und somit bereits unabhängig davon nicht wie vorgesehen
-funktioniert – ein separater, hier nicht behobener Befund.
+selbst). Eine clientseitige Absicherung in `GroupService.acceptInvitation` (vorheriges
+`getGroup(groupId)`) war zum Zeitpunkt dieses Fixes zusätzlich blockiert, weil die Einladungs-UI
+den eingeladenen User vorab ohnehin schon nicht als Mitglied lesen ließ (`groups/{groupId}` war nur
+für aktuelle Mitglieder lesbar) – siehe nächster Absatz, dieser Blocker besteht seit dem
+Invitee-Preview-Fix nicht mehr. `acceptInvitation` selbst wurde dabei bewusst nicht angepasst; das
+Phantom-Mitgliedschafts-Risiko bleibt ein separater, weiterhin offener Befund.
+
+**Bugfix: Invitee-Preview in `GroupInvitationsScreen`.** `groups/{groupId}` read erlaubte bisher
+ausschließlich `isGroupMember(groupId)`. `GroupInvitationsScreen` liest aber genau dieses Dokument
+(über `groupProvider`/`GroupRepository.watchGroup`), um Name und Bild jeder offenen Einladung
+anzuzeigen – für einen Eingeladenen, der noch kein Mitglied ist, führte das zu `permission-denied`,
+dessen `error`-Zweig still `SizedBox.shrink()` rendert. Die Einladungsliste zeigte dadurch **für
+jede** offene Einladung eine leere Kachel statt Name/Bild/Annehmen/Ablehnen-Buttons, obwohl die
+Einladung selbst (unter `group_invitations/{groupId}_{inviteeUid}`) korrekt lesbar war. Behoben
+durch eine gezielte, minimale Rule-Erweiterung: `groups/{groupId}` read erlaubt jetzt zusätzlich
+`hasOpenInvitation(groupId)`, eine neue Hilfsfunktion, die `exists(group_invitations/{groupId}_
+{request.auth.uid})` prüft – dieselbe deterministische Einladungs-ID, die auch die `members`-Create-
+Rule bereits verwendet. Sicher, weil `groups/{groupId}` ausschließlich über `get()`/
+`snapshots()` auf einen vollständig bekannten Dokumentpfad gelesen wird (nie als Liste/Query) und
+eine Einladung nicht fälschbar ist (ihre create-Regel erzwingt den echten Gruppen-Admin als
+`inviterUid`) – ein Nutzer kann sich also nie allein durch Kenntnis einer `groupId` Lesezugriff auf
+eine fremde Gruppe verschaffen. Per echtem Firestore-Rules-Emulator-Test bestätigt (Fälle A–H:
+Mitglied, Eingeladener, Fremder ohne beides, Einladung zu anderer Gruppe, Mitglied ohne
+verbleibendes Einladungsdokument, abgelehnte/gelöschte Einladung, gefälschte Selbst-Einladung,
+pauschales Auflisten der `groups`-Collection).
 
 **Bekannte technische Grenze bei Gruppenbildern:** Firebase Storage Security Rules können keine
 Firestore-Daten lesen. „Nur der Admin von Gruppe X darf das Bild ändern" lässt sich damit auf
@@ -1379,9 +1407,8 @@ hinterlegt, sondern per `--dart-define` injiziert – siehe „TMDB-Integration"
    Erstellungszeitpunkt des Buckets entweder alles sperren oder unsicher offen sein können – bitte
    nach dem Deployment einmal in der Console verifizieren.
 5. **Firestore-Index deployen** – `firestore.indexes.json` (Collection-Group-Indizes auf
-   `members.uid`, nötig für die „Meine Gruppen"-Liste, auf `swipes.uid`, nötig für die
-   Genre-Präferenz-Berechnung (`functions/userPreferences.js`) und die persönliche
-   Statistik-Ansicht (§15, `SwipeRepository.getAllSwipesForUser`), auf `movie_night_polls.status`+
+   `swipes.uid`, nötig für die Genre-Präferenz-Berechnung (`functions/userPreferences.js`, läuft
+   über das Admin-SDK und damit unabhängig von den Firestore Rules), auf `movie_night_polls.status`+
    `.deadline`, nötig für die Scheduled Cloud Function `resolveMoviePolls` (§21), und auf
    `movie_nights.scheduled_at`, nötig für die Scheduled Cloud Function `sendMovieNightReminders`
    (§12/§21) – muss über `firebase deploy --only firestore:indexes` veröffentlicht werden, oder
@@ -1390,7 +1417,13 @@ hinterlegt, sondern per `--dart-define` injiziert – siehe „TMDB-Integration"
    echten (nicht-Emulator) Firestore-Instanz mit `FAILED_PRECONDITION` fehl** – der lokale
    Firestore-Emulator erzwingt Collection-Group-Indizes nicht, weshalb dieser Bedarf beim
    ursprünglichen Bauen des Reminders unbemerkt blieb (nachträglich im Rahmen eines
-   Abschluss-Audits ergänzt).
+   Abschluss-Audits ergänzt). Der in derselben Datei noch vorhandene `members.uid`-Index ist
+   inzwischen verwaist: die einzige Query, für die er gebraucht wurde (die ursprüngliche,
+   `collectionGroup('members')`-basierte „Meine Gruppen"-Liste), wurde durch den sicheren
+   User-Group-Index ersetzt (siehe „Architekturentscheidung" im Abschnitt „Datenmodell (Gruppen)")
+   – keine aktuelle Query (Client oder Cloud Function) nutzt ihn noch. Schadet beim Deployment
+   nicht, ist aber reine, unnötige Altlast; Entfernen aus `firestore.indexes.json` wäre eine
+   eigenständige, hier bewusst nicht vorgenommene Aufräumaktion.
 6. **TMDB API Read Access Token** – wird für alle echten TMDB-Requests benötigt (siehe
    „TMDB-Integration" oben). Ohne ihn zeigt die TMDB-Testseite den Hinweis „TMDB API Key wird
    benötigt.", es werden keine Fake-Daten angezeigt.

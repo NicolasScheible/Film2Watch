@@ -8,7 +8,7 @@
  * unter den Firestore Security Rules als Query (anders als ein `get()` auf
  * einen einzelnen, vollständig bekannten Pfad) nicht beweisbar ist und daher
  * mit `permission-denied` abgelehnt wird - siehe README, Abschnitt
- * "Vorbestehender technischer Befund: watchMyGroups()/myGroupCount()".
+ * "Architekturentscheidung: User-Group-Index users/{uid}/groups/{groupId}".
  *
  * Wird von `onGroupMemberWritten` (siehe `functions/index.js`) bei jedem
  * tatsächlichen Anlegen/Löschen einer `groups/{groupId}/members/{memberUid}`-
