@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { before, describe, it } from 'node:test';
 import admin from 'firebase-admin';
+import { applyMembershipCountDelta } from '../groupMembershipCount.js';
 
 // End-to-End-Test der echten Cloud Function `onGroupMemberWritten` (siehe
 // index.js) gegen den echten Firebase Functions Emulator + Firestore
@@ -127,5 +128,52 @@ describe('onGroupMemberWritten (§15-Gruppen-Limit-Zähler)', () => {
     await new Promise((resolve) => setTimeout(resolve, 3000));
     const snap = await countRef(uid).get();
     assert.equal(snap.data()?.count, 1);
+  });
+});
+
+// Audit-Befund (Abschlussaudit §15/Cloud-Functions): `onGroupMemberWritten`
+// (Cloud Functions v1, "at-least-once"-Zustellung laut Google-Dokumentation)
+// kann für dasselbe zugrunde liegende Create-/Delete-Event theoretisch
+// MEHRFACH ausgeführt werden (Retry nach Timeout/transientem Fehler). Anders
+// als `applyUserGroupIndexEntry` (set()/delete() auf einem vollständig
+// bekannten Dokumentpfad - von Natur aus idempotent) oder `markGroupAsSwiped`
+// (ebenfalls set() auf bekanntem Pfad) verwendet `applyMembershipCountDelta`
+// bewusst `FieldValue.increment()`, das zwar GEGEN GLEICHZEITIGE Aufrufe
+// atomar ist (siehe Doc-Kommentar in groupMembershipCount.js), aber KEINEN
+// Schutz gegen eine erneute Zustellung DESSELBEN Events bietet: die Funktion
+// erhält kein Event-/Idempotenz-Schlüssel-Argument, mit dem sie "schon
+// gesehen" von "neu" unterscheiden könnte - jeder Aufruf addiert den Delta
+// bedingungslos. Dieser Test weist das direkt an der echten, exportierten
+// Funktion nach (keine künstliche Doppelzustellung über den Functions-
+// Emulator simulierbar - der liefert ein Event nie zweimal aus; das ist ein
+// Produktions-Verhalten von Cloud Functions v1 selbst, kein Emulator-
+// Verhalten). Potenzielle Auswirkung: eine seltene doppelte Zustellung
+// ließe den §15-Zähler dauerhaft um 1 von der tatsächlichen Mitgliederzahl
+// abweichen - je nach betroffenem Event-Typ entweder zu hoch (Free-User wird
+// fälschlich eine neue Gruppe verweigert) oder zu niedrig (Free-User kann
+// das Limit um eine Gruppe überschreiten). Bewusst NICHT in diesem Schritt
+// behoben (Audit, keine vorschnelle Implementierung) - siehe README für die
+// Klassifizierung und einen möglichen Reparaturansatz (z. B. ein
+// Transaktions-Claim über die Event-ID, analog zu `claimNotification`).
+describe('onGroupMemberWritten (§15-Gruppen-Limit-Zähler) - Audit: Doppelzustellung', () => {
+  it('BESTÄTIGT: applyMembershipCountDelta ist nicht idempotent gegen eine erneute Zustellung desselben Events', async () => {
+    const uid = `audit-dup-${randomUUID()}`;
+
+    // Simuliert zwei Zustellungen DESSELBEN Create-Events (gleicher Delta,
+    // keine zweite echte Mitgliedschaft) - exakt das, was eine "at-least-
+    // once"-Wiederholung durch die Cloud-Functions-Infrastruktur wäre.
+    await applyMembershipCountDelta({ firestore: db, uid, delta: 1 });
+    await applyMembershipCountDelta({ firestore: db, uid, delta: 1 });
+
+    const snap = await countRef(uid).get();
+    // Tatsächliche Mitgliederzahl ist 1 (nur eine echte Mitgliedschaft wurde
+    // je angelegt) - der Zähler steht aber bei 2, weil die Funktion die
+    // doppelte Zustellung nicht erkennen kann. assert.equal (nicht
+    // assert.notEqual) macht den Fehler absichtlich sichtbar: schlägt dieser
+    // Test künftig fehl, weil der Zähler korrekt bei 1 steht, wurde die
+    // Idempotenz zwischenzeitlich nachgerüstet - dann ist dieser
+    // Audit-Befund behoben und dieser Test (inkl. Kommentar) sollte entfernt
+    // oder umgekehrt werden.
+    assert.equal(snap.data()?.count, 2, 'Erwartete, bestätigte Diskrepanz: Zähler=2 statt tatsächlich 1 Mitgliedschaft');
   });
 });

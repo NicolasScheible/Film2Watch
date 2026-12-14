@@ -53,6 +53,22 @@ antwortet mit einer Klartext-Fehlermeldung statt JSON). Abhilfe: `HTTPS_PROXY`/`
 ...`) - unschädlich, weil dieser Prozess ausschließlich mit sich selbst über `127.0.0.1`
 kommuniziert, was `NO_PROXY` ohnehin bereits als Ausnahme vorsieht.
 
+**Wichtig – Projekt-ID muss zwischen Functions-Emulator und Test-Client übereinstimmen:** alle
+`test/*.test.mjs`-Dateien initialisieren das Admin-SDK mit
+`process.env.GCLOUD_PROJECT || 'film2watch-rules-test'`. Wird der Emulator ohne explizites Projekt
+gestartet (z. B. per `firebase emulators:exec --only firestore,functions "..."` ohne `--project`,
+ohne vorher gesetztes `GCLOUD_PROJECT` und ohne `.firebaserc`), erkennt die Firebase-CLI stattdessen
+ein Demo-Projekt (`demo-no-project` o. ä.). Der Functions-Emulator registriert seine Trigger dann
+für dieses Demo-Projekt, während die Tests weiterhin gegen `film2watch-rules-test` schreiben – zwei
+getrennte, voneinander isolierte Firestore-Datenbereiche im selben Emulator-Prozess. Jeder
+**komplette** End-to-End-Trigger-Test schlägt dann fehl (das erwartete Dokument entsteht nie,
+`waitFor*`-Hilfsfunktionen laufen bis zum vollen Timeout), ohne dass das etwas mit den getesteten
+Cloud Functions selbst zu tun hätte. Ein `.firebaserc` im Repo-Root (`{"projects": {"default":
+"film2watch-rules-test"}}`) macht dies unabhängig vom genauen Aufrufmuster robust, indem die CLI
+ohne explizites `--project`/`GCLOUD_PROJECT` auf dasselbe Projekt wie die Tests zurückfällt; die
+oben dokumentierten expliziten `--project`/`GCLOUD_PROJECT`-Angaben bleiben davon unberührt und
+weiterhin empfohlen, da sie die Absicht direkt am Aufruf sichtbar machen.
+
 - `test/matchEngine.test.mjs`: echte End-to-End-Tests gegen den laufenden Trigger - Swipes
   werden real in Firestore geschrieben, der echte Cloud-Function-Trigger läuft mit, und es
   wird auf das entstehende (oder ausbleibende) Match-Dokument gewartet.
